@@ -2057,7 +2057,39 @@ def prepare_trellismx_bvt32_experts(
         top_k=top_k,
         global_intermediate_size=global_intermediate_size,
     )
-    outer_plan = plan_trellismx(meta)
+    if (
+        str(getattr(runtime, "tile_layout", "")) == "hyb_n32k64"
+        and local % 128 != 0
+        and local % 64 == 0
+    ):
+        from .planning import (
+            ActivationMode,
+            ActivationSpec,
+            MoEGeometry,
+            WeightPacking,
+            WeightPlanConstraints,
+            plan_weights,
+        )
+
+        outer_plan = plan_weights(
+            source=replace(meta.source(), extent=None),
+            activation=ActivationSpec(
+                mode=ActivationMode.A8,
+                nonlinearity="silu",
+                io_dtype=torch.bfloat16,
+                swiglu_limit=_SWIGLU_LIMIT,
+            ),
+            geometry=MoEGeometry(
+                num_experts=meta.num_experts,
+                hidden_size=meta.hidden_size,
+                intermediate_size=meta.intermediate_size,
+            ),
+            constraints=WeightPlanConstraints(
+                required_packing=WeightPacking.TRELLIS_NATIVE,
+            ),
+        )
+    else:
+        outer_plan = plan_trellismx(meta)
     impl_plan = outer_plan._impl
     rt_activation = str(getattr(runtime, "activation", "silu"))
     rt_swiglu_lim = float(getattr(runtime, "swiglu_limit", _SWIGLU_LIMIT))
@@ -2104,7 +2136,7 @@ def prepare_trellismx_bvt32_experts(
             gate_up_suh=gate_suh,
             down_svh=down_svh,
         )
-        if hidden % 512 == 0
+        if hidden % 512 == 0 and local % 128 == 0
         else None
     )
     contract = TrellisMxP8Contract(
