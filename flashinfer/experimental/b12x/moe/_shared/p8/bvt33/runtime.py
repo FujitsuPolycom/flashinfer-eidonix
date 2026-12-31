@@ -79,7 +79,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 36
+BVT33_COMPILE_VERSION = 37
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -236,7 +236,7 @@ def _compile_bvt33_bundle(
                 topk=topk,
                 hidden=hidden,
                 tile_m_shift=4,
-                zero_invalid_routes=True,
+                zero_invalid_routes=False,
                 route_is_fp16=True,
                 use_pdl=use_pdl,
             ),

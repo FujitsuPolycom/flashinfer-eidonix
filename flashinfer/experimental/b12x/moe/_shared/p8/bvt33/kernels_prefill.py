@@ -261,6 +261,8 @@ def _p8k_fc1_prod_1plane_rate(
                 )
         b_off0 = Uint32((n8_0 * Int32(32) + lane) << Int32(3))
         sl_a, sl_b = bvt33_halo_n32k64_const(raw_cur, lane, rate)
+        p0 = Uint32(0)
+        p1 = Uint32(0)
         if cutlass.const_expr(exact_n128) or valid_n:
             for ni in cutlass.range_constexpr(4):
                 p0, p1 = bvt33_unpack_n32k64_qmma_ni(
@@ -288,6 +290,8 @@ def _p8k_fc1_prod_1plane_rate(
                         ptid, (k32_b + Int32(1)) & Int32(3), k32_b + Int32(1), is_m64, hidden,
                     )
             b_off1 = Uint32(4096) + Uint32((n8_0 * Int32(32) + lane) << Int32(3))
+            p0 = Uint32(0)
+            p1 = Uint32(0)
             if cutlass.const_expr(exact_n128) or valid_n:
                 for ni in cutlass.range_constexpr(4):
                     p0, p1 = bvt33_unpack_n32k64_qmma_ni(
@@ -413,6 +417,8 @@ def _p8k_fc1_prod_loop_rate(
                 else:
                     if cutlass.const_expr(gated):
                         slu_a, slu_b = bvt33_halo_n32k64_const(raw_u, lane, rate)
+                    p0 = Uint32(0)
+                    p1 = Uint32(0)
                     if valid_n:
                         for ni in cutlass.range_constexpr(4):
                             p0, p1 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
@@ -441,6 +447,8 @@ def _p8k_fc1_prod_loop_rate(
                             ptid, (k32_b + Int32(1)) & Int32(3), k32_b + Int32(1), is_m64, hidden,
                         )
                     b_off1 = Uint32(4096) + Uint32((n8_0 * Int32(32) + lane) << Int32(3))
+                    p0 = Uint32(0)
+                    p1 = Uint32(0)
                     if cutlass.const_expr(exact_n128) or valid_n:
                         for ni in cutlass.range_constexpr(4):
                             p0, p1 = bvt33_unpack_n32k64_qmma_ni(slg_b, s_pair, ni, rate, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
@@ -476,6 +484,8 @@ def _p8k_fc1_prod_loop_rate(
                     ptid, (k32_a + Int32(1)) & Int32(3), k32_a + Int32(1), is_m64, hidden,
                 )
             b_off0 = Uint32((n8_0 * Int32(32) + lane) << Int32(3))
+            p0 = Uint32(0)
+            p1 = Uint32(0)
             if valid_n:
                 for ni in cutlass.range_constexpr(4):
                     p0, p1 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
@@ -486,6 +496,8 @@ def _p8k_fc1_prod_loop_rate(
             if cutlass.const_expr(gated):
                 sbu = w1_base_e + (Int64(n32_u if valid_n else Int32(0)) * Int64(n_k64) + Int64(k64)) * sb64_bytes
                 slu_a, slu_b = bvt33_load_n32k64_const(sbu, lane, rate, l2_policy, use_noalloc, False)
+                p0 = Uint32(0)
+                p1 = Uint32(0)
                 if valid_n:
                     for ni in cutlass.range_constexpr(4):
                         p0, p1 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
@@ -507,6 +519,8 @@ def _p8k_fc1_prod_loop_rate(
                         ptid, (k32_b + Int32(1)) & Int32(3), k32_b + Int32(1), is_m64, hidden,
                     )
                 b_off1 = Uint32(4096) + Uint32((n8_0 * Int32(32) + lane) << Int32(3))
+                p0 = Uint32(0)
+                p1 = Uint32(0)
                 if valid_n:
                     for ni in cutlass.range_constexpr(4):
                         p0, p1 = bvt33_unpack_n32k64_qmma_ni(slg_b, s_pair, ni, rate, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
