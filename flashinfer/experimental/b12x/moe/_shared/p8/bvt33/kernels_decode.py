@@ -198,7 +198,7 @@ def _p8k_dec_half_loop(
                 )
                 acc = b33_fma_f32(dot_lo, b33_ue8m0_to_f32(ue) * Float32(0.25), acc)
         k128 = k128 + k_step
-    return acc
+    return acc * Float32(32.0)
 
 
 @cute.jit
@@ -439,7 +439,7 @@ def _p8k_dec_full_compact_loop(
                     acc1,
                 )
         k128 = k128 + k_step
-    return acc0, acc1
+    return acc0 * Float32(32.0), acc1 * Float32(32.0)
 
 
 @cute.jit
@@ -885,7 +885,7 @@ def _hyb4x32_dec_n32_compact_loop(
             acc2 = b33_fma_f32(bvt33_dot_4x32_h2x4_ni(sl_lo, s_lut_lo, x0, x1, x2, x3, 2, r_lo, lut_entries, sign_xor_mode), sa_lo, acc2)
             acc3 = b33_fma_f32(bvt33_dot_4x32_h2x4_ni(sl_lo, s_lut_lo, x0, x1, x2, x3, 3, r_lo, lut_entries, sign_xor_mode), sa_lo, acc3)
         k32 = k32 + k_step
-    return acc0, acc1, acc2, acc3
+    return acc0 * Float32(32.0), acc1 * Float32(32.0), acc2 * Float32(32.0), acc3 * Float32(32.0)
 
 
 @cute.jit
@@ -1155,7 +1155,7 @@ def _n32k64_dec_compact_loop(
                 acc2 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 2, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab_lo, acc2)
                 acc3 = b33_fma_f32(bvt33_dot_n32k64_h2x4_ni(sl_lb, s_lut_lo, z0, z1, z2, z3, 3, r_lo, bb_lo, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed), sab_lo, acc3)
         k64 = k64 + k64_step
-    return acc0, acc1, acc2, acc3
+    return acc0 * Float32(32.0), acc1 * Float32(32.0), acc2 * Float32(32.0), acc3 * Float32(32.0)
 
 
 @cute.jit
@@ -2426,6 +2426,44 @@ class Bvt33DecW2FusedH128Kernel:
             act_base = Int64(d_act_raw_ptr.toint()) + Int64(route) * Int64(
                 self.inter * 2
             )
+            # Power-of-two per-route normalization so |H128/H64(d_act_raw) * inv_s_act| <= 30.2,
+            # avoiding FP16 s_x_h2 saturation/clipping on large SwiGLU activations and
+            # avoiding FP16 subnormal underflow on small activations (0.0 ULP power-of-2 scale).
+            local_max = Float32(0.0)
+            blk = warp
+            while blk < n_i128:
+                col = (blk << Int32(7)) + (lane << Int32(2))
+                r0, r1 = b3_ld_nc_v2_u32(act_base + Int64(col) * Int64(2))
+                v0, v1 = b3_unpack_h2_to_f32x2(r0)
+                v2, v3 = b3_unpack_h2_to_f32x2(r1)
+                m01 = b3_fmax_f32(b3_fabs_f32(v0), b3_fabs_f32(v1))
+                m23 = b3_fmax_f32(b3_fabs_f32(v2), b3_fabs_f32(v3))
+                local_max = b3_fmax_f32(local_max, b3_fmax_f32(m01, m23))
+                blk = blk + Int32(4)
+            if cutlass.const_expr((self.inter % 128) == 64):
+                if warp == Int32(0) and lane < Int32(16):
+                    col_t = (n_i128 << Int32(7)) + (lane << Int32(2))
+                    r0, r1 = b3_ld_nc_v2_u32(act_base + Int64(col_t) * Int64(2))
+                    v0, v1 = b3_unpack_h2_to_f32x2(r0)
+                    v2, v3 = b3_unpack_h2_to_f32x2(r1)
+                    m01 = b3_fmax_f32(b3_fabs_f32(v0), b3_fabs_f32(v1))
+                    m23 = b3_fmax_f32(b3_fabs_f32(v2), b3_fabs_f32(v3))
+                    local_max = b3_fmax_f32(local_max, b3_fmax_f32(m01, m23))
+            local_max = b3_fmax_f32(local_max, b3_shfl_xor_f32(local_max, 16))
+            local_max = b3_fmax_f32(local_max, b3_shfl_xor_f32(local_max, 8))
+            local_max = b3_fmax_f32(local_max, b3_shfl_xor_f32(local_max, 4))
+            local_max = b3_fmax_f32(local_max, b3_shfl_xor_f32(local_max, 2))
+            local_max = b3_fmax_f32(local_max, b3_shfl_xor_f32(local_max, 1))
+            if lane == Int32(0):
+                b3_st_shared_f32(s_part + Uint32(warp << Int32(2)), local_max)
+            cute.arch.sync_threads()
+            raw_amax = b3_fmax_f32(
+                b3_fmax_f32(b3_ld_shared_f32(s_part), b3_ld_shared_f32(s_part + Uint32(4))),
+                b3_fmax_f32(b3_ld_shared_f32(s_part + Uint32(8)), b3_ld_shared_f32(s_part + Uint32(12))),
+            )
+            ue_act, inv_s_act = b3_pow2_ceil_ue8m0(raw_amax * Float32(168.0))
+            s_act = b33_ue8m0_to_f32(ue_act)
+
             blk = warp
             while blk < n_i128:
                 col = (blk << Int32(7)) + (lane << Int32(2))
@@ -2435,6 +2473,10 @@ class Bvt33DecW2FusedH128Kernel:
                 if cutlass.const_expr(self.apply_h128):
                     v0, v1, v2, v3 = b3_had128_warp4(v0, v1, v2, v3, lane)
                 v0, v1, v2, v3 = b3_k32_perm_warp4(v0, v1, v2, v3, lane)
+                v0 = v0 * inv_s_act
+                v1 = v1 * inv_s_act
+                v2 = v2 * inv_s_act
+                v3 = v3 * inv_s_act
                 b3_st_shared_u32(
                     s_x_h2 + Uint32((col >> Int32(1)) * Int32(4)),
                     b3_pack_f32x2_to_h2_sat(v0, v1),
@@ -2458,6 +2500,10 @@ class Bvt33DecW2FusedH128Kernel:
                     if cutlass.const_expr(self.apply_h128):
                         v0, v1, v2, v3 = b3_had64_warp4(v0, v1, v2, v3, lane)
                     v0, v1, v2, v3 = b3_k32_perm_warp4(v0, v1, v2, v3, lane)
+                    v0 = v0 * inv_s_act
+                    v1 = v1 * inv_s_act
+                    v2 = v2 * inv_s_act
+                    v3 = v3 * inv_s_act
                     if lane < Int32(16):
                         b3_st_shared_u32(
                             s_x_h2 + Uint32((col_t >> Int32(1)) * Int32(4)),
@@ -2499,7 +2545,7 @@ class Bvt33DecW2FusedH128Kernel:
                     if cutlass.const_expr(self.n_tile == 32):
                         if tid < Int32(32):
                             col = n_blk * Int32(32) + tid
-                            rs = b3_ld_nc_f16_as_f32(rs_base + Int64(col) * Int64(2))
+                            rs = b3_ld_nc_f16_as_f32(rs_base + Int64(col) * Int64(2)) * s_act
                             val = (
                                 b3_ld_shared_f32(s_part + Uint32(tid << Int32(2)))
                                 + b3_ld_shared_f32(s_part + Uint32((Int32(32) + tid) << Int32(2)))
@@ -2515,7 +2561,7 @@ class Bvt33DecW2FusedH128Kernel:
                             half_n = tid >> Int32(5)
                             r_loc = tid & Int32(31)
                             col = n_blk * Int32(64) + tid
-                            rs = b3_ld_nc_f16_as_f32(rs_base + Int64(col) * Int64(2))
+                            rs = b3_ld_nc_f16_as_f32(rs_base + Int64(col) * Int64(2)) * s_act
                             val = (
                                 b3_ld_shared_f32(s_part + Uint32(((half_n * Int32(64) + r_loc) << Int32(2))))
                                 + b3_ld_shared_f32(s_part + Uint32(((half_n * Int32(64) + Int32(32) + r_loc) << Int32(2))))
@@ -2560,7 +2606,7 @@ class Bvt33DecW2FusedH128Kernel:
                         if tid < Int32(32):
                             col = n_blk * Int32(32) + tid
                             if col < Int32(self.hidden):
-                                rs = b3_ld_nc_f16_as_f32(rs_base + Int64(col) * Int64(2))
+                                rs = b3_ld_nc_f16_as_f32(rs_base + Int64(col) * Int64(2)) * s_act
                                 val = (
                                     b3_ld_shared_f32(s_part + Uint32(tid << Int32(2)))
                                     + b3_ld_shared_f32(s_part + Uint32((Int32(32) + tid) << Int32(2)))
@@ -2577,7 +2623,7 @@ class Bvt33DecW2FusedH128Kernel:
                             r_loc = tid & Int32(31)
                             col = n_blk * Int32(64) + tid
                             if col < Int32(self.hidden):
-                                rs = b3_ld_nc_f16_as_f32(rs_base + Int64(col) * Int64(2))
+                                rs = b3_ld_nc_f16_as_f32(rs_base + Int64(col) * Int64(2)) * s_act
                                 val = (
                                     b3_ld_shared_f32(s_part + Uint32(((half_n * Int32(64) + r_loc) << Int32(2))))
                                     + b3_ld_shared_f32(s_part + Uint32(((half_n * Int32(64) + Int32(32) + r_loc) << Int32(2))))
@@ -2640,7 +2686,7 @@ class Bvt33DecW2FusedH128Kernel:
                         half_n = tid >> Int32(4)
                         r_loc = tid & Int32(15)
                         col = n_blk * Int32(32) + tid
-                        rs = b3_ld_nc_f16_as_f32(rs_base + Int64(col) * Int64(2))
+                        rs = b3_ld_nc_f16_as_f32(rs_base + Int64(col) * Int64(2)) * s_act
                         val = (
                             b3_ld_shared_f32(
                                 s_part
@@ -2675,11 +2721,11 @@ class Bvt33DecW2FusedH128Kernel:
                     if t_in_4 == Int32(0):
                         c0 = n16_tot * Int32(16) + r_in_8
                         c1 = c0 + Int32(8)
-                        acc0 = acc0 * b3_ld_nc_f16_as_f32(
-                            rs_base + Int64(c0) * Int64(2)
+                        acc0 = acc0 * (
+                            b3_ld_nc_f16_as_f32(rs_base + Int64(c0) * Int64(2)) * s_act
                         )
-                        acc1 = acc1 * b3_ld_nc_f16_as_f32(
-                            rs_base + Int64(c1) * Int64(2)
+                        acc1 = acc1 * (
+                            b3_ld_nc_f16_as_f32(rs_base + Int64(c1) * Int64(2)) * s_act
                         )
                         if cutlass.const_expr(self.out_is_fp16):
                             o_base = Int64(routes_out_ptr.toint()) + Int64(
