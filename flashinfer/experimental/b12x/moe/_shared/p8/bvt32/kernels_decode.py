@@ -58,6 +58,7 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_pack_f32x2_to_h2,
     b3_pin_r,
     b3_pow2_ceil_ue8m0,
+    b3_red_add_shared_u32_1,
     b3_shfl_up_i32,
     b3_shfl_xor_f32,
     b3_silu_cap10,
@@ -72,6 +73,7 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_st_shared_f32,
     b3_st_shared_i32,
     b3_st_shared_u32,
+    b3_st_shared_v4_zero,
     b3_swiglu_cap10,
     b3_unpack_bf16x2_to_f32x2,
     b3_unpack_h2_to_f32x2,
@@ -195,7 +197,7 @@ class Bvt32PrepAMxfp8Kernel:
 
 
 # =============================================================================
-# 2. Single-CTA 8-Warp Packed Histogram Route Grouper (Regimes 1 & 2)
+# 2. Single-CTA 8-Warp Per-Warp Histogram Route Grouper (Regimes 1 & 2)
 # =============================================================================
 
 
@@ -274,10 +276,10 @@ class Bvt32RouteGroupKernel:
     ):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        # SMEM: s_wcnt2[4*512]=2048 u32, s_cnt[512], s_off[512], s_toff_hi[512], s_toff_lo[512], s_wsum_{r,th,tl}[16 each]
-        smem = cute.arch.alloc_smem(Uint32, 4 * 512 + 4 * 512 + 48, alignment=16)
-        s_wcnt2 = shared_ptr_to_u32(smem)
-        s_cnt = s_wcnt2 + Uint32(4 * 512 * 4)
+        # SMEM: s_wcnt[8*512]=4096 u32, s_cnt[512], s_off[512], s_toff_hi[512], s_toff_lo[512], s_wsum_{r,th,tl}[16 each]
+        smem = cute.arch.alloc_smem(Uint32, 8 * 512 + 4 * 512 + 48, alignment=16)
+        s_wcnt = shared_ptr_to_u32(smem)
+        s_cnt = s_wcnt + Uint32(8 * 512 * 4)
         s_off = s_cnt + Uint32(512 * 4)
         s_toff_hi = s_off + Uint32(512 * 4)
         s_toff_lo = s_toff_hi + Uint32(512 * 4)
@@ -293,9 +295,9 @@ class Bvt32RouteGroupKernel:
         E = Int32(self.experts)
         tile_m = Int32(self.tile_m)
 
-        for i in cutlass.range_constexpr(8):
+        for i in cutlass.range_constexpr(4):
             idx = tid + Int32(i * 256)
-            b3_st_shared_u32(s_wcnt2 + Uint32(idx << Int32(2)), Uint32(0))
+            b3_st_shared_v4_zero(s_wcnt + Uint32(idx << Int32(4)))
         if tid == Int32(0):
             meta_i64 = Int64(d_meta_ptr.toint())
             b3_st_global_i32(meta_i64 + Int64(4), Int32(0))
@@ -309,36 +311,46 @@ class Bvt32RouteGroupKernel:
         r_end = (warp + Int32(1)) * chunk
         if r_end > R:
             r_end = R
-        w_pair = warp >> Int32(1)
-        w_hi = warp & Int32(1)
-        w_inc = Uint32(0x00010000) if w_hi != Int32(0) else Uint32(1)
+        w_base = s_wcnt + Uint32(warp << Int32(11))
 
         tids_i64 = Int64(topk_ids_ptr.toint())
         r = r_beg + lane
         while r < r_end:
             eid = b3_ld_nc_i32(tids_i64 + Int64(r) * Int64(4))
             if eid >= Int32(0) and eid < E:
-                b3_atomic_add_shared_u32(
-                    s_wcnt2 + Uint32(((w_pair * Int32(512) + eid) << Int32(2))), w_inc
-                )
+                b3_red_add_shared_u32_1(w_base + Uint32(eid << Int32(2)))
             r = r + Int32(32)
         cute.arch.sync_threads()
 
-        # Cross-warp exclusive prefix sum per expert
+        # Cross-warp exclusive prefix sum per expert (issue all 8 LDS before stores to hide SMEM latency)
         for p in cutlass.range_constexpr(2):
             e = Int32(p * 256) + tid
             if e < E:
-                acc = Int32(0)
-                for wp in cutlass.range_constexpr(4):
-                    addr = s_wcnt2 + Uint32(((Int32(wp * 512) + e) << Int32(2)))
-                    packed = b3_ld_shared_u32(addr)
-                    c_lo = Int32(packed & Uint32(0xFFFF))
-                    c_hi = Int32(packed >> Uint32(16))
-                    off_lo = Uint32(acc) & Uint32(0xFFFF)
-                    acc = acc + c_lo
-                    off_hi = Uint32(acc) & Uint32(0xFFFF)
-                    acc = acc + c_hi
-                    b3_st_shared_u32(addr, off_lo | (off_hi << Uint32(16)))
+                base_e = s_wcnt + Uint32(e << Int32(2))
+                c0 = b3_ld_shared_i32(base_e + Uint32(0 * 512 * 4))
+                c1 = b3_ld_shared_i32(base_e + Uint32(1 * 512 * 4))
+                c2 = b3_ld_shared_i32(base_e + Uint32(2 * 512 * 4))
+                c3 = b3_ld_shared_i32(base_e + Uint32(3 * 512 * 4))
+                c4 = b3_ld_shared_i32(base_e + Uint32(4 * 512 * 4))
+                c5 = b3_ld_shared_i32(base_e + Uint32(5 * 512 * 4))
+                c6 = b3_ld_shared_i32(base_e + Uint32(6 * 512 * 4))
+                c7 = b3_ld_shared_i32(base_e + Uint32(7 * 512 * 4))
+                a1 = c0
+                a2 = a1 + c1
+                a3 = a2 + c2
+                a4 = a3 + c3
+                a5 = a4 + c4
+                a6 = a5 + c5
+                a7 = a6 + c6
+                acc = a7 + c7
+                b3_st_shared_i32(base_e + Uint32(0 * 512 * 4), Int32(0))
+                b3_st_shared_i32(base_e + Uint32(1 * 512 * 4), a1)
+                b3_st_shared_i32(base_e + Uint32(2 * 512 * 4), a2)
+                b3_st_shared_i32(base_e + Uint32(3 * 512 * 4), a3)
+                b3_st_shared_i32(base_e + Uint32(4 * 512 * 4), a4)
+                b3_st_shared_i32(base_e + Uint32(5 * 512 * 4), a5)
+                b3_st_shared_i32(base_e + Uint32(6 * 512 * 4), a6)
+                b3_st_shared_i32(base_e + Uint32(7 * 512 * 4), a7)
                 b3_st_shared_i32(s_cnt + Uint32(e << Int32(2)), acc)
             else:
                 b3_st_shared_i32(s_cnt + Uint32(e << Int32(2)), Int32(0))
@@ -482,13 +494,10 @@ class Bvt32RouteGroupKernel:
         while r < r_end:
             eid = b3_ld_nc_i32(tids_i64 + Int64(r) * Int64(4))
             if eid >= Int32(0) and eid < E:
-                old = b3_atomic_add_shared_u32(
-                    s_wcnt2 + Uint32(((w_pair * Int32(512) + eid) << Int32(2))), w_inc
-                )
-                rel = (
-                    Int32(old >> Uint32(16))
-                    if w_hi != Int32(0)
-                    else Int32(old & Uint32(0xFFFF))
+                rel = Int32(
+                    b3_atomic_add_shared_u32(
+                        w_base + Uint32(eid << Int32(2)), Uint32(1)
+                    )
                 )
                 dst = b3_ld_shared_i32(s_off + Uint32(eid << Int32(2))) + rel
                 tok = r // Int32(self.topk)
