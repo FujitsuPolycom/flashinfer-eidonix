@@ -763,6 +763,38 @@ def b3_atomic_add_shared_u32(addr: Uint32, val: Uint32, *, loc=None, ip=None) ->
 
 
 @dsl_user_op
+def b3_red_add_shared_u32_1(addr: Uint32, *, loc=None, ip=None) -> None:
+    """Shared-memory +1 reduction (discarded return) lowering to ATOMS.POPC.INC.32 on Blackwell."""
+    llvm.inline_asm(
+        None,
+        [Uint32(addr).ir_value(loc=loc, ip=ip)],
+        "red.shared.add.u32 [$0], 1;",
+        "r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def b3_st_shared_v4_zero(addr: Uint32, *, loc=None, ip=None) -> None:
+    """16-byte aligned zero store to shared memory (STS.128 [addr], RZ)."""
+    llvm.inline_asm(
+        None,
+        [Uint32(addr).ir_value(loc=loc, ip=ip)],
+        "{ .reg .u32 z; mov.u32 z, 0; st.shared.v4.u32 [$0], {z, z, z, z}; }",
+        "r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def b3_atomic_add_global_i32(addr: Int64, val: Int32, *, loc=None, ip=None) -> Int32:
     return Int32(
         llvm.inline_asm(

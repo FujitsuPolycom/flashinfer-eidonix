@@ -374,3 +374,310 @@ def test_bvt32_all_regimes_and_invalid_routes_cuda(m_tokens: int):
             out_r0.float().flatten(), out_r1.float().flatten(), dim=0
         ).item()
         assert cos > 0.998, f"Regime 0 vs Regime 1 cosine mismatch: {cos}"
+
+
+def _route_group_reference(
+    topk_ids: torch.Tensor,
+    expert_rates: torch.Tensor,
+    *,
+    experts: int,
+    tile_m: int,
+) -> tuple[
+    int,
+    list[int],
+    list[int],
+    list[int],
+    dict[int, list[tuple[int, int]]],
+]:
+    """Reference CPU implementation of Bvt32RouteGroupKernel LPT tile schedule and grouping."""
+    m_tokens, topk = topk_ids.shape
+    flat_ids = topk_ids.cpu().tolist()
+    rates = expert_rates.cpu().tolist()
+    per_expert: list[list[tuple[int, int]]] = [[] for _ in range(experts)]
+    for tok in range(m_tokens):
+        for k in range(topk):
+            r = tok * topk + k
+            eid = int(flat_ids[tok][k])
+            if 0 <= eid < experts:
+                per_expert[eid].append((tok, r))
+
+    offsets = [0] * experts
+    off = 0
+    for e in range(experts):
+        offsets[e] = off
+        off += len(per_expert[e])
+
+    hi_tiles: list[tuple[int, int, int]] = []
+    lo_tiles: list[tuple[int, int, int]] = []
+    for e in range(experts):
+        c = len(per_expert[e])
+        if c == 0:
+            continue
+        bucket = hi_tiles if int(rates[e]) >= 5 else lo_tiles
+        for m_off in range(0, c, tile_m):
+            bucket.append((e, offsets[e] + m_off, min(tile_m, c - m_off)))
+
+    tiles = hi_tiles + lo_tiles
+    tile_eid = [t[0] for t in tiles]
+    tile_off = [t[1] for t in tiles]
+    tile_cnt = [t[2] for t in tiles]
+    groups = {e: sorted(per_expert[e]) for e in range(experts) if per_expert[e]}
+    return len(tiles), tile_eid, tile_off, tile_cnt, groups
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+def test_bvt32_route_group_exact_parity_and_atoms_popc_inc_cuda(tmp_path, monkeypatch):
+    """Verify exact route-group parity across M/skew/invalid cases and ATOMS.POPC.INC.32 SASS."""
+    import re
+    import shutil
+    import subprocess
+
+    from cutlass.cutlass_dsl import Int32
+
+    from b12x._lib import compiler as b12x_compiler
+    from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
+    from b12x._lib.utils.device import current_cuda_stream
+    from b12x.moe._shared.p8.bvt32.kernels_decode import Bvt32RouteGroupKernel
+    from b12x.moe._shared.p8.bvt32.runtime import _fake_ptrs, _ptr
+
+    dev = torch.device("cuda:0")
+    cache_dir = tmp_path / "rg_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(cache_dir))
+    b12x_compiler._MEMORY_CACHE.clear()
+
+    def _compile_rg(
+        *,
+        experts: int,
+        topk: int,
+        hidden: int,
+        tile_m: int,
+        zero_invalid_routes: bool,
+        route_is_fp16: bool,
+        tag: str,
+    ):
+        kern = Bvt32RouteGroupKernel(
+            experts=experts,
+            topk=topk,
+            hidden=hidden,
+            tile_m=tile_m,
+            zero_invalid_routes=zero_invalid_routes,
+            route_is_fp16=route_is_fp16,
+            use_pdl=False,
+        )
+        stream = current_cuda_stream()
+        args = _fake_ptrs(9) + (Int32(0), stream)
+        return b12x_compile(
+            kern,
+            *args,
+            options=f"--opt-level 3 --ptxas-options=--maxrregcount={kern.max_rregcount}",
+            compile_spec=KernelCompileSpec.from_key(
+                f"test_rg.{tag}", 1, (experts, topk, hidden, tile_m, zero_invalid_routes, route_is_fp16)
+            ),
+        )
+
+    def _run_and_check(
+        prog,
+        topk_ids: torch.Tensor,
+        expert_rates: torch.Tensor,
+        *,
+        experts: int,
+        hidden: int,
+        tile_m: int,
+        zero_invalid_routes: bool,
+        route_is_fp16: bool,
+    ):
+        m_tokens, topk = topk_ids.shape
+        total_r = m_tokens * topk
+        max_tiles = total_r + experts + 16
+        d_sorted_tok = torch.full((max(total_r, 1),), -99, dtype=torch.int32, device=dev)
+        d_sorted_route = torch.full((max(total_r, 1),), -99, dtype=torch.int32, device=dev)
+        d_tile_eid = torch.full((max_tiles,), -1, dtype=torch.int32, device=dev)
+        d_tile_off = torch.full((max_tiles,), -1, dtype=torch.int32, device=dev)
+        d_tile_cnt = torch.full((max_tiles,), -1, dtype=torch.int32, device=dev)
+        d_meta = torch.tensor([999, 777, 888], dtype=torch.int32, device=dev)
+        rt_dtype = torch.float16 if route_is_fp16 else torch.float32
+        routes_out = torch.full((max(total_r, 1), hidden), 3.25, dtype=rt_dtype, device=dev)
+
+        stream = current_cuda_stream()
+        prog(
+            _ptr(topk_ids),
+            _ptr(expert_rates),
+            _ptr(d_sorted_tok),
+            _ptr(d_sorted_route),
+            _ptr(d_tile_eid),
+            _ptr(d_tile_off),
+            _ptr(d_tile_cnt),
+            _ptr(d_meta),
+            _ptr(routes_out),
+            Int32(m_tokens),
+            stream,
+        )
+        torch.cuda.synchronize(dev)
+
+        ref_nt, ref_eid, ref_off, ref_cnt, ref_groups = _route_group_reference(
+            topk_ids, expert_rates, experts=experts, tile_m=tile_m
+        )
+        meta_cpu = d_meta.cpu().tolist()
+        assert meta_cpu == [ref_nt, 0, 0], f"meta mismatch: {meta_cpu} vs {[ref_nt, 0, 0]}"
+        assert d_tile_eid[:ref_nt].cpu().tolist() == ref_eid
+        assert d_tile_off[:ref_nt].cpu().tolist() == ref_off
+        assert d_tile_cnt[:ref_nt].cpu().tolist() == ref_cnt
+
+        stok_cpu = d_sorted_tok.cpu().tolist()
+        srt_cpu = d_sorted_route.cpu().tolist()
+        seen_total = 0
+        for e in sorted(ref_groups):
+            # Locate expert e's slice via tile metadata.
+            e_tiles = [
+                (ref_off[i], ref_cnt[i])
+                for i in range(ref_nt)
+                if ref_eid[i] == e
+            ]
+            start = e_tiles[0][0]
+            count = sum(cnt for _, cnt in e_tiles)
+            actual_pairs = sorted(
+                zip(stok_cpu[start : start + count], srt_cpu[start : start + count])
+            )
+            assert actual_pairs == ref_groups[e], f"expert {e} route mismatch"
+            seen_total += count
+
+        # Check invalid-row zeroing contract.
+        flat_ids = topk_ids.reshape(-1)
+        invalid_mask = (flat_ids < 0) | (flat_ids >= experts)
+        if zero_invalid_routes:
+            if invalid_mask.any():
+                assert (routes_out[invalid_mask] == 0).all()
+            if (~invalid_mask).any():
+                assert (routes_out[~invalid_mask] == 3.25).all()
+        else:
+            assert (routes_out[:total_r] == 3.25).all()
+
+    # 1. Main sweep: M = 1, 4, 16, 64, 512, 2048, 4096 (uniform, skewed, duplicate, invalid/padded)
+    experts = 384
+    topk = 6
+    hidden = 128
+    rates = torch.tensor([(e * 3) % 9 for e in range(experts)], dtype=torch.uint8, device=dev)
+    prog_16 = _compile_rg(
+        experts=experts,
+        topk=topk,
+        hidden=hidden,
+        tile_m=16,
+        zero_invalid_routes=True,
+        route_is_fp16=True,
+        tag="e384_t16_z1_fp16",
+    )
+    torch.manual_seed(2027)
+    for m in (1, 4, 16, 64, 512, 2048, 4096):
+        ids = torch.randint(0, experts, (m, topk), dtype=torch.int32, device=dev)
+        # Inject invalid/padded routes (-1 and >= experts) and duplicate experts.
+        ids[0, 0] = -1
+        ids[-1, -1] = experts
+        if m >= 16:
+            ids[1:8, :] = 7  # duplicate/hot expert
+        _run_and_check(
+            prog_16,
+            ids,
+            rates,
+            experts=experts,
+            hidden=hidden,
+            tile_m=16,
+            zero_invalid_routes=True,
+            route_is_fp16=True,
+        )
+
+    # All-to-one-expert extreme skew + all-invalid batch at M=4096 (R=24,576)
+    _run_and_check(
+        prog_16,
+        torch.full((4096, topk), 13, dtype=torch.int32, device=dev),
+        rates,
+        experts=experts,
+        hidden=hidden,
+        tile_m=16,
+        zero_invalid_routes=True,
+        route_is_fp16=True,
+    )
+    _run_and_check(
+        prog_16,
+        torch.full((64, topk), -1, dtype=torch.int32, device=dev),
+        rates,
+        experts=experts,
+        hidden=hidden,
+        tile_m=16,
+        zero_invalid_routes=True,
+        route_is_fp16=True,
+    )
+
+    # 2. High-R near 65,535 boundary + non-pow2 tile_m=96, E=512, topk=10, zero_invalid_routes=False
+    prog_96 = _compile_rg(
+        experts=512,
+        topk=10,
+        hidden=128,
+        tile_m=96,
+        zero_invalid_routes=False,
+        route_is_fp16=False,
+        tag="e512_t96_z0_fp32",
+    )
+    rates512 = torch.tensor([e % 8 for e in range(512)], dtype=torch.uint8, device=dev)
+    # R = 65,530 (<= 65,535) all routed to a single expert -> proves full u32 slot has no 16-bit wrap.
+    ids_hi = torch.full((6553, 10), 42, dtype=torch.int32, device=dev)
+    ids_hi[0, 0] = -1
+    ids_hi[-1, -1] = 512
+    _run_and_check(
+        prog_96,
+        ids_hi,
+        rates512,
+        experts=512,
+        hidden=128,
+        tile_m=96,
+        zero_invalid_routes=False,
+        route_is_fp16=False,
+    )
+
+    # 3. Audit SASS & resource usage: STACK=0, LOCAL=0, ATOMS.POPC.INC.32 emitted, no ATOMS.ADD RZ
+    nvdisasm = shutil.which("nvdisasm") or "/usr/local/cuda/bin/nvdisasm"
+    cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    if pathlib.Path(nvdisasm).is_file() and pathlib.Path(cuobjdump).is_file():
+        obj_files = sorted(cache_dir.rglob("*.o"))
+        assert obj_files, f"No compiled .o cubin wrappers in {cache_dir}"
+        found_popc_inc = 0
+        for obj in obj_files:
+            raw = obj.read_bytes()
+            pos = 0
+            idx_n = 0
+            while True:
+                idx = raw.find(b"\x7fELF", pos)
+                if idx < 0:
+                    break
+                pos = idx + 4
+                if idx == 0:
+                    continue
+                cubin = cache_dir / f"{obj.stem}_{idx_n}.cubin"
+                cubin.write_bytes(raw[idx:])
+                idx_n += 1
+                res_p = subprocess.run(
+                    [cuobjdump, "--dump-resource-usage", str(cubin)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res_p.returncode != 0 or "REG:" not in res_p.stdout:
+                    continue
+                for line in res_p.stdout.splitlines():
+                    m_res = re.search(r"REG:(\d+)\s+STACK:(\d+).*?LOCAL:(\d+)", line)
+                    if m_res:
+                        assert int(m_res.group(2)) == 0 and int(m_res.group(3)) == 0, line
+                dis_p = subprocess.run(
+                    [nvdisasm, str(cubin)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                assert "ATOMS.POPC.INC.32" in dis_p.stdout, (
+                    f"Expected ATOMS.POPC.INC.32 in {obj.name}"
+                )
+                assert not re.search(r"ATOMS\.ADD\s+RZ,", dis_p.stdout), (
+                    f"Unexpected ATOMS.ADD RZ fallback in {obj.name}"
+                )
+                found_popc_inc += 1
+        assert found_popc_inc >= 2
